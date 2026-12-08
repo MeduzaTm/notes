@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Заметки v2.2: файловое хранилище, сигналы, /leak и /burn."""
+"""Заметки v4: файловое хранилище или PostgreSQL, /slowsql."""
 import json
 import logging
 import signal
@@ -56,27 +56,202 @@ LEAK = []                                    # сюда складываем з�
 LEAK_MAX_MB = int(os.environ.get("LEAK_MAX_MB", "1024"))   # потолок суммарной утечки
 
 
+STORE = os.environ.get("STORE", "file")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
+# В файловом режиме сторонних зависимостей нет.
+if STORE == "postgres":
+    try:
+        import psycopg
+    except ImportError:
+        print("STORE=postgres требует psycopg[binary]>=3.2,<4", file=sys.stderr)
+        sys.exit(2)
+elif STORE != "file":
+    print("STORE должен быть file или postgres", file=sys.stderr)
+    sys.exit(2)
+
+STORAGE_ERRORS = (OSError, ValueError) + ((psycopg.Error,) if STORE == "postgres" else ())
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS notes (
+    id         serial PRIMARY KEY,
+    text       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+
+
+def pg_connect():
+    # Соединение на каждый запрос: просто, но без пула и с лишней задержкой.
+    # Компромисс осознанный, пул появится, когда нагрузка это оправдает.
+    return psycopg.connect(DATABASE_URL, connect_timeout=3)
+
+
+def pg_init():
+    with pg_connect() as conn:
+        conn.execute(SCHEMA_SQL)
+
+
+def pg_list():
+    with pg_connect() as conn:
+        rows = conn.execute(
+            "SELECT id, text, created_at FROM notes ORDER BY id"
+        ).fetchall()
+    return [
+        {"id": r[0], "text": r[1], "created_at": r[2].isoformat()} for r in rows
+    ]
+
+
+def pg_add(text):
+    with pg_connect() as conn:
+        # параметры передаются отдельно от SQL: защита от SQL-инъекций
+        return conn.execute(
+            "INSERT INTO notes (text) VALUES (%s) RETURNING id", (text,)
+        ).fetchone()[0]
+
+
+def pg_ready():
+    try:
+        with pg_connect() as conn:
+            conn.execute("SELECT 1")
+        return True
+    except psycopg.Error:
+        return False
+
+
+def pg_sleep(sec):
+    with pg_connect() as conn:
+        conn.execute("SELECT pg_sleep(%s)", (sec,))
+
+PG_INITIALIZED = False
+PG_INIT_LOCK = threading.Lock()
+
+
+def ensure_pg_schema():
+    # Если база была недоступна при старте, повторяем создание схемы при запросе.
+    global PG_INITIALIZED
+    with PG_INIT_LOCK:
+        if not PG_INITIALIZED:
+            pg_init()
+            PG_INITIALIZED = True
+
+
+def list_notes():
+    if STORE == "postgres":
+        ensure_pg_schema()
+        return pg_list()
+    return read_notes()
+
+
+def save_note(text):
+    if STORE == "postgres":
+        ensure_pg_schema()
+        return pg_add(text)
+    return add_note(text)
+
+
+def storage_ready():
+    if STORE == "postgres":
+        try:
+            ensure_pg_schema()
+            return pg_ready()
+        except psycopg.Error:
+            return False
+    return os.access(os.path.dirname(DATA), os.W_OK)
+
+
+def initialize_storage():
+    if STORE == "postgres":
+        try:
+            ensure_pg_schema()
+        except psycopg.Error as e:
+            log.warning("база пока недоступна: %s", e)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def send(self, code, body, ctype="application/json; charset=utf-8"):
-        data = body.encode("utf-8")
-        self.send_response(code)
+    # HTTP/1.1: соединение остаётся открытым, поэтому Content-Length обязателен
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, status, body, ctype="application/json; charset=utf-8", extra=None):
+        """Единственное место, где пишется ответ: всегда с Content-Length."""
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
-    def json(self, code, obj):
-        self.send(code, json.dumps(obj, ensure_ascii=False))
+    def _json(self, status, obj, extra=None):
+        self._send(status, json.dumps(obj, ensure_ascii=False), extra=extra)
 
-    def _json(self, code, obj):
-        self.json(code, obj)
+    def _text(self, status, body):
+        self._send(status, body, "text/plain; charset=utf-8")
 
-    def _text(self, code, body):
-        self.send(code, body, "text/plain; charset=utf-8")
-
-    def do_GET(self):
+    def _handle(self):
         parsed = urlparse(self.path)
+        path = parsed.path
         qs = parse_qs(parsed.query)
+        routes = {"/", "/notes", "/healthz", "/readyz", "/headers", "/slow",
+                  "/error", "/leak", "/burn", "/slowsql"}
+        if path not in routes:
+            self.close_connection = True  # тело неизвестного запроса не читаем
+            return self._json(404, {"error": "not found"})
+        allowed = "GET, POST" if path == "/notes" else "GET"
+        if self.command not in allowed.split(", ") and self.command != "HEAD":
+            self.close_connection = True  # непрочитанное тело не станет следующим запросом
+            return self._json(405, {"error": "method not allowed"}, {"Allow": allowed})
+        if self.command == "POST":
+            return self._create_note()
+        if path == "/":
+            return self._text(200, f"Notes service v{VERSION}\n")
+        if path == "/healthz":
+            return self._text(200, "ok")
+        if path == "/readyz":
+            ok = storage_ready()
+            return self._text(200 if ok else 503, "ready" if ok else "not ready")
+        if path == "/notes":
+            try:
+                return self._json(200, list_notes())
+            except STORAGE_ERRORS as e:
+                log.error("ошибка хранилища: %s", e)
+                return self._json(500, {"error": "storage"})
+        if path == "/slowsql":
+            if STORE == "file":
+                return self._json(501, {"error": "postgres only"})
+            try:
+                sec = int(qs.get("sec", ["0"])[0])
+            except ValueError:
+                sec = -1
+            if not 0 <= sec <= 30:
+                return self._json(400, {"error": "sec must be 0..30"})
+            try:
+                pg_sleep(sec)
+            except psycopg.Error as e:
+                log.error("ошибка хранилища: %s", e)
+                return self._json(500, {"error": "storage"})
+            return self._text(200, "slept %d" % sec)
+        if path == "/headers":
+            # демонстрационный эндпоинт: приложение показывает, что оно получило
+            self._send(200, json.dumps(dict(self.headers.items()), ensure_ascii=False))
+            return
+        if path == "/slow":
+            try:
+                sec = int(parse_qs(parsed.query).get("sec", ["0"])[0])
+            except ValueError:
+                sec = -1
+            if not 0 <= sec <= 120:
+                self._send(400, '{"error":"sec must be 0..120"}')
+                return
+            time.sleep(sec)
+            self._send(200, "slept %d" % sec, "text/plain; charset=utf-8")
+            return
+        if path == "/error":
+            # всегда 500: для тренировки алертов и разбора логов
+            self._send(500, '{"error":"synthetic"}')
+            return
         # демонстрационные эндпоинты: в реальном сервисе их бы не было
         if parsed.path == "/leak":
             try:
@@ -99,58 +274,45 @@ class Handler(BaseHTTPRequestHandler):
             while time.monotonic() < end:            # активное ожидание грузит одно ядро
                 pass
             return self._text(200, "burned %d\n" % sec)
-        path = parsed.path
-        if path == "/":
-            self.send(200, f"Notes service v{VERSION}\n", "text/plain; charset=utf-8")
-        elif path == "/healthz":
-            self.send(200, "ok", "text/plain; charset=utf-8")
-        elif path == "/readyz":
-            ok = os.access(os.path.dirname(DATA), os.W_OK)
-            self.send(200 if ok else 503, "ready" if ok else "not ready",
-                      "text/plain; charset=utf-8")
-        elif path == "/notes":
-            try:
-                self.json(200, read_notes())
-            except OSError as e:
-                print(f"ошибка хранилища: {e}", file=sys.stderr)
-                self.json(500, {"error": "storage"})
-        else:
-            self.json(404, {"error": "not found"})
 
-    def do_POST(self):
-        if urlparse(self.path).path != "/notes":
-            self.json(404, {"error": "not found"})
-            return
+    def _create_note(self):
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError
             text = json.loads(self.rfile.read(length))["text"]
         except (ValueError, KeyError, TypeError):
-            self.json(400, {"error": "нужен JSON {\"text\": \"...\"}"})
-            return
+            self.close_connection = True
+            return self._json(400, {"error": "нужен JSON {\"text\": \"...\"}"})
         if not isinstance(text, str) or not text.strip() or len(text) > 1000:
-            self.json(400, {"error": "text: от 1 до 1000 символов"})
-            return
+            return self._json(400, {"error": "text: от 1 до 1000 символов"})
         try:
-            self.json(201, {"id": add_note(text)})
-        except OSError as e:
-            print(f"ошибка хранилища: {e}", file=sys.stderr)
-            self.json(500, {"error": "storage"})
+            self._json(201, {"id": save_note(text)})
+        except STORAGE_ERRORS as e:
+            log.error("ошибка хранилища: %s", e)
+            self._json(500, {"error": "storage"})
 
-    def do_PUT(self):
-        # Контракт тестов урока 1.6: неподдерживаемый метод даёт 405.
-        self.json(405, {"error": "method not allowed"})
+    def do_GET(self):
+        self._handle()
 
-    do_DELETE = do_PATCH = do_OPTIONS = do_PUT
+    do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_GET
+
+    def __getattr__(self, name):
+        # BaseHTTPRequestHandler ищет do_<метод>; неизвестные методы тоже дают 405.
+        if name.startswith("do_"):
+            return self._handle
+        raise AttributeError(name)
 
     def log_message(self, fmt, *args):
-        if getattr(self, "path", "") not in ("/healthz", "/readyz"):
-            print(f"{self.address_string()} {fmt % args}", file=sys.stderr)
+        if urlparse(getattr(self, "path", "")).path not in ("/healthz", "/readyz"):
+            log.info("%s %s", self.address_string(), fmt % args)
 
 
 STOP_TIMEOUT = 10  # секунд на дорабатывание открытых запросов
 
 
 def main():
+    initialize_storage()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = False  # server_close() ждёт обработчики запросов
     stopping = threading.Event()
