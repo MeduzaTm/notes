@@ -1,51 +1,59 @@
+# Общие настройки ротации логов; ниже подключаются как *logging
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   notes:
-    # образ собирается из Dockerfile в корне репозитория (урок 4.2)
     build: .
     environment:
-      # хранилище в PostgreSQL (в образе по умолчанию HOST=0.0.0.0 и порт 8080)
       STORE: postgres
-      # строка подключения из .env: хост «db» это имя сервиса
       DATABASE_URL: ${DATABASE_URL}
-      # версия приложения; если в .env пусто, будет «dev»
       APP_VERSION: ${APP_VERSION:-dev}
-    ports:
-      # только с этой машины; наружу порт не открыт
-      - "127.0.0.1:8080:8080"
+    # ports убран: приложение видно только внутри сети notes-net
     depends_on:
       db:
-        # ждать не просто запуска db, а статуса healthy
         condition: service_healthy
     restart: unless-stopped
+    logging: *logging
 
   db:
-    # готовый образ PostgreSQL, закреплена мажорная версия 18, latest не используем (в проде фиксируют точный тег или digest)
     image: postgres:18
     environment:
-      # при первом старте образ создаст базу и пользователя с этими именами
       POSTGRES_DB: notes
       POSTGRES_USER: notes
-      # значение берётся из .env, в самом файле пароля нет
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
-      # том pgdata подключается в каталог данных postgres:18 (не в .../data)
       - pgdata:/var/lib/postgresql
     healthcheck:
-      # готова ли база принимать соединения; код выхода 0 значит «здорова»
-      # -h 127.0.0.1: проверка по сети, а не через сокет (причина выше, в теории)
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U notes -d notes"]
-      interval: 5s      # как часто проверять
-      timeout: 3s       # сколько ждать ответа одной проверки
-      retries: 10       # неудач подряд до статуса unhealthy
-      start_period: 10s # первые 10 секунд неудачи не считаются
-    # поднимать после падения, но не после ручной остановки
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
+    logging: *logging
+
+  proxy:
+    image: nginx:1.30
+    ports:
+      # единственные опубликованные порты стека
+      - "80:80"
+      - "443:443"
+    volumes:
+      # конфиг и сертификат монтируются только для чтения
+      - ./deploy/nginx/compose.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/tls:/etc/nginx/tls:ro
+    depends_on:
+      - notes
+    restart: unless-stopped
+    logging: *logging
 
 volumes:
-  # объявляем том; Docker создаст его как notes_pgdata (префикс проекта)
   pgdata:
 
 networks:
   default:
-    # явное имя сети вместо notes_default: к ней позже подключится мониторинг
     name: notes-net
