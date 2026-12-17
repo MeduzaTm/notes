@@ -1,36 +1,29 @@
-# База закреплена по минорной версии, latest не используем
-FROM python:3.13-slim
-
-# Рабочий каталог: инструкции ниже выполняются в нём, каталог создаётся сам
-WORKDIR /app
-
-# Пользователь и каталог данных создаются до USER, пока мы ещё root.
-# Слой стоит выше кода: он не меняется, значит живёт в кэше.
-RUN groupadd --gid 10001 notes \
- && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin notes \
- && mkdir /data && chown 10001:10001 /data
-
-# Сначала зависимости: этот слой меняется редко и живёт в кэше.
-# COPY кладёт файл в текущий каталог образа (точка в конце, это /app).
-# pip ставит пакеты из списка (-r), --no-cache-dir не оставляет в образе кэш скачанного
+# Стадия 1: сборка зависимостей в виртуальное окружение
+FROM python:3.13-slim AS builder
+WORKDIR /build
+# venv в /opt/venv: этот путь должен совпасть в обеих стадиях
+RUN python -m venv /opt/venv
+# Каталог с python из venv первым в PATH: pip ставит пакеты именно в venv
+ENV PATH="/opt/venv/bin:$PATH"
+# Сначала только зависимости: слой кэшируется, пока requirements.txt не менялся
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Потом код: меняется часто, пересобирается только он
+# Стадия 2: итоговый образ, только venv и код
+FROM python:3.13-slim
+WORKDIR /app
+# ENV не наследуется между стадиями: PATH задаём заново
+ENV PATH="/opt/venv/bin:$PATH" \
+    HOST=0.0.0.0 PORT=8080 NOTES_DATA=/data/notes.txt
+# Из стадии builder берём только готовый venv
+COPY --from=builder /opt/venv /opt/venv
 COPY app.py .
-
-# Конфигурация по умолчанию, её читает приложение: слушаем все интерфейсы контейнера,
-# заметки пишем в файл внутри каталога /data
-ENV HOST=0.0.0.0 PORT=8080 NOTES_DATA=/data/notes.txt
-
-# Запись «слушаем 8080»: документация для человека, порт не публикует
-# Дальше и сам контейнер работает не от root
+# Пользователь и каталог данных создаются до USER (как в уроке 4.2)
+RUN groupadd --gid 10001 notes \
+ && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin notes \
+ && mkdir /data && chown 10001:10001 /data
 USER 10001:10001
-	
 EXPOSE 8080
-
-# команда запуска в exec-форме: python получает PID 1 и сигналы
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
   CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')"
-
 CMD ["python", "app.py"]
