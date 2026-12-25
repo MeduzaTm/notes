@@ -1,12 +1,10 @@
 version: 2
 updates:
-  # обновления версий actions из workflow
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  - package-ecosystem: docker
+    directory: /
     schedule:
-      interval: "weekly"
-  # обновления pip-зависимостей
-  - package-ecosystem: "pip"
-    directory: "/"
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
+      interval: weekly
