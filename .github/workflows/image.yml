@@ -56,7 +56,7 @@ jobs:
             aquasec/trivy:0.74.0 image -q --format cyclonedx \
             "$IMAGE:$VERSION" > sbom.cdx.json
 
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: sbom-${{ env.VERSION }}
           path: sbom.cdx.json
