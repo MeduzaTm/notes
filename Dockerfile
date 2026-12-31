@@ -1,5 +1,5 @@
 # Стадия 1: сборка зависимостей в виртуальное окружение
-FROM python:3.13-slim AS builder
+FROM python:3.15-slim AS builder
 WORKDIR /build
 # venv в /opt/venv: этот путь должен совпасть в обеих стадиях
 RUN python -m venv /opt/venv
@@ -10,7 +10,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Стадия 2: итоговый образ, только venv и код
-FROM python:3.13-slim
+FROM python:3.15-slim
 # Обновляем системные пакеты: закрываем уязвимости, исправленные позже сборки базового образа
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
